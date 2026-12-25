@@ -48,6 +48,15 @@ open "dist/FlClash Traffic Monitor.app"
 
 也可以将 `dist/FlClash Traffic Monitor.app` 拖入 `/Applications`，并在托盘右键菜单勾选 **开机自动启动**。
 
+> **macOS（尤其是 Apple Silicon）从 GitHub Releases 下载后提示“已损坏，无法打开”怎么办？**
+> 本项目为免费开源软件，未使用 Apple Developer 付费公证证书。通过浏览器下载解压后会被 macOS 自动加上 `com.apple.quarantine` 隔离属性，导致 Gatekeeper 拦截并误报“已损坏”。在终端执行一次以下命令移除隔离属性即可正常打开：
+>
+> ```zsh
+> xattr -cr "/Applications/FlClash Traffic Monitor.app"
+> # 如果尚未拖入应用程序目录，请替换为实际路径，例如：
+> # xattr -cr ~/Downloads/"FlClash Traffic Monitor.app"
+> ```
+
 ### Windows（交叉编译或在 Windows 本机编译）
 
 在 macOS / Linux 上交叉编译（零 CGO 依赖）：

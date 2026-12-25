@@ -56,4 +56,11 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Ad-hoc sign the entire .app bundle (required on Apple Silicon macOS).
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$BUNDLE_DIR"
+  codesign --verify --deep --strict "$BUNDLE_DIR"
+fi
+
+file "$BIN_PATH"
 echo "Built: $BUNDLE_DIR"
