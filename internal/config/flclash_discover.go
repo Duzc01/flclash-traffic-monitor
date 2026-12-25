@@ -3,11 +3,13 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -23,7 +25,7 @@ const (
 	DiscoveryConfigParseError DiscoveryStatus = "parse_error"
 )
 
-// DiscoveryResult contains details read from FlClash's running preferences or config.yaml.
+// DiscoveryResult contains details read from FlClash's running preferences, config.yaml, or live probe.
 type DiscoveryResult struct {
 	Status          DiscoveryStatus `json:"status"`
 	Ready           bool            `json:"ready"`
@@ -47,6 +49,9 @@ type flclashPatchConfig struct {
 	FindProcessMode    string `json:"find-process-mode"`
 }
 
+// probeControllerFunc is replaceable in tests.
+var probeControllerFunc = probeControllerHTTP
+
 // CandidateFlClashConfigPaths returns known FlClash config.yaml locations for the current OS.
 func CandidateFlClashConfigPaths() []string {
 	var paths []string
@@ -61,6 +66,7 @@ func CandidateFlClashConfigPaths() []string {
 	case "darwin":
 		paths = append(paths,
 			filepath.Join(home, "Library", "Application Support", "com.follow.clash", "config.yaml"),
+			filepath.Join(home, "Library", "Containers", "com.follow.clash", "Data", "Library", "Application Support", "com.follow.clash", "config.yaml"),
 		)
 	case "windows":
 		appData := os.Getenv("APPDATA")
@@ -104,6 +110,7 @@ func CandidateFlClashPrefsPaths() []string {
 	case "darwin":
 		paths = append(paths,
 			filepath.Join(home, "Library", "Preferences", "com.follow.clash.plist"),
+			filepath.Join(home, "Library", "Containers", "com.follow.clash", "Data", "Library", "Preferences", "com.follow.clash.plist"),
 		)
 	case "windows":
 		appData := os.Getenv("APPDATA")
@@ -134,15 +141,19 @@ func CandidateFlClashPrefsPaths() []string {
 }
 
 // DiscoverFlClash locates and parses FlClash's active controller configuration without modifying it.
-// FlClash hot-toggles external-controller in Flutter shared_preferences (patchClashConfig) without
-// immediately rewriting config.yaml, so preferences are checked first and config.yaml serves as fallback.
+// Order:
+//  1. Live Flutter shared_preferences (FlClash hot-writes external-controller & secret here).
+//  2. FlClash config.yaml.
+//  3. Live HTTP probe on detected addr (or default 127.0.0.1:9090) so secret-free older FlClash
+//     versions connect immediately and auth-required controllers give an accurate diagnostic.
 func DiscoverFlClash() DiscoveryResult {
-	var prefRes *DiscoveryResult
+	var best *DiscoveryResult
+
 	if res, ok := discoverFromPreferences(); ok {
 		if res.Ready {
 			return res
 		}
-		prefRes = &res
+		best = &res
 	}
 
 	for _, p := range CandidateFlClashConfigPaths() {
@@ -154,19 +165,76 @@ func DiscoverFlClash() DiscoveryResult {
 		if cfgRes.Ready {
 			return cfgRes
 		}
-		if prefRes != nil {
-			return *prefRes
+		if best == nil || (best.ControllerAddr == "" && cfgRes.ControllerAddr != "") {
+			cp := cfgRes
+			best = &cp
 		}
-		return cfgRes
 	}
 
-	if prefRes != nil {
-		return *prefRes
+	// Probe live controller endpoint (handles secret-free FlClash 0.8.x or unparsed plist layouts).
+	probeAddr := "127.0.0.1:9090"
+	if best != nil && best.ControllerAddr != "" {
+		probeAddr = best.ControllerAddr
+	}
+	statusCode := probeControllerFunc(probeAddr)
+	if statusCode == http.StatusOK {
+		cfgPath := ""
+		findProc := ""
+		if best != nil {
+			cfgPath = best.ConfigPath
+			findProc = best.FindProcessMode
+		}
+		return DiscoveryResult{
+			Status:          DiscoveryReady,
+			Ready:           true,
+			ConfigPath:      cfgPath,
+			ControllerAddr:  probeAddr,
+			Secret:          "",
+			HasSecret:       false,
+			FindProcessMode: findProc,
+			Message:         "已检测到本机免密外部控制器 (" + probeAddr + ")",
+		}
+	}
+	if statusCode == http.StatusUnauthorized {
+		cfgPath := ""
+		findProc := ""
+		if best != nil {
+			cfgPath = best.ConfigPath
+			findProc = best.FindProcessMode
+		}
+		return DiscoveryResult{
+			Status:          DiscoveryMissingSecret,
+			Ready:           false,
+			ConfigPath:      cfgPath,
+			ControllerAddr:  probeAddr,
+			HasSecret:       false,
+			FindProcessMode: findProc,
+			Message:         "已检测到外部控制器正在运行 (" + probeAddr + ")，但未能自动读取密钥。请在「设置」中手动粘贴 FlClash 的外部控制器密钥。",
+		}
+	}
+
+	if best != nil {
+		return *best
 	}
 	return DiscoveryResult{
 		Status:  DiscoveryConfigNotFound,
-		Message: "未找到 FlClash 配置文件，请确认 FlClash 已运行或在设置中手动填写控制器地址。",
+		Message: "未找到 FlClash 配置文件，请确认 FlClash 已运行并在「设置 → 通用」打开「外部控制器」开关。",
 	}
+}
+
+func probeControllerHTTP(addr string) int {
+	client := &http.Client{
+		Timeout: 800 * time.Millisecond,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+	resp, err := client.Get("http://" + addr + "/version")
+	if err != nil {
+		return 0
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
 }
 
 func discoverFromPreferences() (DiscoveryResult, bool) {
@@ -191,32 +259,45 @@ func discoverFromPreferences() (DiscoveryResult, bool) {
 }
 
 func discoverDarwinPreferences() (DiscoveryResult, bool) {
-	// Export live preferences via macOS defaults (captures cfprefsd memory cache immediately).
-	plistPath := ""
-	if cands := CandidateFlClashPrefsPaths(); len(cands) > 0 {
-		plistPath = cands[0]
+	cands := CandidateFlClashPrefsPaths()
+	primaryPath := ""
+	if len(cands) > 0 {
+		primaryPath = cands[0]
 	}
 
-	exportCmd := exec.Command("/usr/bin/defaults", "export", "com.follow.clash", "-")
-	plistBytes, err := exportCmd.Output()
-	if err == nil && len(plistBytes) > 0 {
-		plutil := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", "-")
-		plutil.Stdin = bytes.NewReader(plistBytes)
-		if jsonBytes, err := plutil.Output(); err == nil {
-			if res, ok := ParseSharedPreferencesJSON(jsonBytes, plistPath); ok {
-				return res, true
+	// 1. Read only the `flutter.config` string key via `defaults read`.
+	// This avoids `plutil -convert json` failing whenever macOS adds NSDate/NSData keys
+	// (such as Sparkle update timestamps or window frame blobs) to the plist.
+	for _, domain := range []string{"com.follow.clash"} {
+		out, err := exec.Command("/usr/bin/defaults", "read", domain, "flutter.config").Output()
+		if err == nil {
+			trimmed := bytes.TrimSpace(out)
+			if len(trimmed) > 0 {
+				if res, ok := ParseFlutterConfigJSON(trimmed, primaryPath); ok {
+					return res, true
+				}
 			}
 		}
 	}
 
-	// Fallback: convert plist file directly if present.
-	if plistPath != "" {
-		if _, err := os.Stat(plistPath); err == nil {
-			plutil := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", plistPath)
-			if jsonBytes, err := plutil.Output(); err == nil {
-				if res, ok := ParseSharedPreferencesJSON(jsonBytes, plistPath); ok {
+	// 2. Fallback: extract `flutter.config` directly from plist files (handles sandboxed Containers).
+	for _, plistPath := range cands {
+		if _, err := os.Stat(plistPath); err != nil {
+			continue
+		}
+		out, err := exec.Command("/usr/bin/plutil", "-extract", `flutter\.config`, "raw", "-o", "-", plistPath).Output()
+		if err == nil {
+			trimmed := bytes.TrimSpace(out)
+			if len(trimmed) > 0 {
+				if res, ok := ParseFlutterConfigJSON(trimmed, plistPath); ok {
 					return res, true
 				}
+			}
+		}
+		// 3. Final fallback: convert full plist to JSON (works when no NSDate/NSData keys exist).
+		if jsonBytes, err := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", plistPath).Output(); err == nil {
+			if res, ok := ParseSharedPreferencesJSON(jsonBytes, plistPath); ok {
+				return res, true
 			}
 		}
 	}
@@ -235,29 +316,41 @@ func ParseSharedPreferencesJSON(raw []byte, sourcePath string) (DiscoveryResult,
 		return DiscoveryResult{}, false
 	}
 
-	var flutterCfg struct {
-		PatchClashConfig flclashPatchConfig `json:"patchClashConfig"`
-	}
 	switch v := cfgRaw.(type) {
 	case string:
-		if err := json.Unmarshal([]byte(v), &flutterCfg); err != nil {
-			return DiscoveryResult{}, false
-		}
+		return ParseFlutterConfigJSON([]byte(v), sourcePath)
 	default:
 		b, err := json.Marshal(v)
 		if err != nil {
 			return DiscoveryResult{}, false
 		}
-		if err := json.Unmarshal(b, &flutterCfg); err != nil {
-			return DiscoveryResult{}, false
-		}
+		return ParseFlutterConfigJSON(b, sourcePath)
+	}
+}
+
+// ParseFlutterConfigJSON extracts external-controller & secret from FlClash's `flutter.config` JSON string.
+func ParseFlutterConfigJSON(raw []byte, sourcePath string) (DiscoveryResult, bool) {
+	var flutterCfg struct {
+		PatchClashConfig *flclashPatchConfig `json:"patchClashConfig"`
+		ClashConfig      *flclashPatchConfig `json:"clashConfig"`
+	}
+	if err := json.Unmarshal(raw, &flutterCfg); err != nil {
+		return DiscoveryResult{}, false
+	}
+
+	patch := flutterCfg.PatchClashConfig
+	if patch == nil {
+		patch = flutterCfg.ClashConfig
+	}
+	if patch == nil {
+		return DiscoveryResult{}, false
 	}
 
 	return buildDiscoveryResult(
 		sourcePath,
-		flutterCfg.PatchClashConfig.ExternalController,
-		flutterCfg.PatchClashConfig.Secret,
-		flutterCfg.PatchClashConfig.FindProcessMode,
+		patch.ExternalController,
+		patch.Secret,
+		patch.FindProcessMode,
 	), true
 }
 
@@ -300,7 +393,7 @@ func buildDiscoveryResult(sourcePath, rawAddr, rawSecret, findProcess string) Di
 	}
 	if secret == "" {
 		res.Status = DiscoveryMissingSecret
-		res.Message = "FlClash 外部控制器密钥为空，请在 FlClash「设置 → 通用 → 外部控制器密钥」中填写任意密钥。"
+		res.Message = "已检测到外部控制器配置 (" + addr + ")，但密钥为空。如果新版 FlClash 需要密钥，请检查「外部控制器密钥」设置。"
 		return res
 	}
 	res.Status = DiscoveryReady
@@ -311,8 +404,11 @@ func buildDiscoveryResult(sourcePath, rawAddr, rawSecret, findProcess string) Di
 
 func normalizeControllerAddr(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || strings.EqualFold(s, "close") || strings.EqualFold(s, "false") {
 		return ""
+	}
+	if strings.EqualFold(s, "open") || strings.EqualFold(s, "true") {
+		return "127.0.0.1:9090"
 	}
 	s = strings.TrimPrefix(s, "http://")
 	s = strings.TrimPrefix(s, "https://")

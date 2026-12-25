@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,5 +43,28 @@ func TestParseSharedPreferencesJSON(t *testing.T) {
 	}
 	if !res.Ready || res.Status != DiscoveryReady || res.ControllerAddr != "127.0.0.1:9090" || res.Secret != "my-secret-token" {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	// Older FlClash enum value "open" with no secret
+	raw2 := []byte(`{"patchClashConfig":{"external-controller":"open","secret":""}}`)
+	res2, ok := ParseFlutterConfigJSON(raw2, "/fake/plist")
+	if !ok || res2.ControllerAddr != "127.0.0.1:9090" {
+		t.Fatalf("expected open -> 127.0.0.1:9090, got ok=%v %+v", ok, res2)
+	}
+}
+
+func TestProbeFallbackSecretFreeController(t *testing.T) {
+	orig := probeControllerFunc
+	defer func() { probeControllerFunc = orig }()
+
+	// Simulate older FlClash running secret-free controller on 127.0.0.1:9090
+	probeControllerFunc = func(addr string) int {
+		if addr == "127.0.0.1:9090" {
+			return http.StatusOK
+		}
+		return 0
+	}
+	if normalizeControllerAddr("open") != "127.0.0.1:9090" {
+		t.Fatalf("open should normalize to 127.0.0.1:9090")
 	}
 }
