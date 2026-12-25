@@ -33,3 +33,14 @@ func TestParseFlClashConfigFile(t *testing.T) {
 		t.Fatalf("expected ready with normalized addr, got %+v", res3)
 	}
 }
+
+func TestParseSharedPreferencesJSON(t *testing.T) {
+	raw := []byte(`{"flutter.config":"{\"patchClashConfig\":{\"external-controller\":\"127.0.0.1:9090\",\"secret\":\"my-secret-token\",\"find-process-mode\":\"always\"}}"}`)
+	res, ok := ParseSharedPreferencesJSON(raw, "/fake/shared_preferences.json")
+	if !ok {
+		t.Fatalf("expected ok=true")
+	}
+	if !res.Ready || res.Status != DiscoveryReady || res.ControllerAddr != "127.0.0.1:9090" || res.Secret != "my-secret-token" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
